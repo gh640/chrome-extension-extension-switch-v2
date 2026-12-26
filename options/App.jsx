@@ -4,8 +4,11 @@ import {
   getAllExtensions,
   getExcludedExtensionIds,
   getIconUrl,
-  switchExcludedStatus,
+  setExcludedStatus,
+  watchExcludedExtensionIds,
 } from "../utils.js";
+
+const LOAD_ERROR = "Could not load extensions or their exclusion settings.";
 
 export default function App() {
   const [extensions, setExtensions] = useState([]);
@@ -17,16 +20,21 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    let receivedChange = false;
+    const stopWatching = watchExcludedExtensionIds((ids) => {
+      receivedChange = true;
+      setExcludedIds(ids);
+    });
 
     Promise.all([getAllExtensions(), getExcludedExtensionIds()])
       .then(([extensions, excludedIds]) => {
         if (active) {
           setExtensions(extensions);
-          setExcludedIds(excludedIds);
+          if (!receivedChange) setExcludedIds(excludedIds);
         }
       })
       .catch(() => {
-        if (active) setError("Could not load extensions or their exclusion settings.");
+        if (active) setError(LOAD_ERROR);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -34,10 +42,11 @@ export default function App() {
 
     return () => {
       active = false;
+      stopWatching();
     };
   }, []);
 
-  async function handleChange(extension) {
+  async function handleChange(extension, excluded) {
     if (saveInProgress.current) return;
 
     saveInProgress.current = true;
@@ -45,7 +54,12 @@ export default function App() {
     setError("");
 
     try {
-      setExcludedIds(await switchExcludedStatus(extension.id, excludedIds));
+      await setExcludedStatus(extension.id, excluded);
+      try {
+        setExtensions(await getAllExtensions());
+      } catch {
+        setError("The exclusion setting was saved, but the extension list could not be refreshed.");
+      }
     } catch {
       setError(`Could not save the exclusion setting for "${extension.name}".`);
     } finally {
@@ -69,7 +83,7 @@ export default function App() {
             extension={extension}
             excluded={excludedIds.includes(extension.id)}
             disabled={saving}
-            onChange={() => handleChange(extension)}
+            onChange={(event) => handleChange(extension, event.target.checked)}
           />
         ))}
       </div>

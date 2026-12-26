@@ -45,22 +45,36 @@ export async function getExcludedExtensionIds() {
   return result[EXCLUDED_EXTENSIONS_KEY] || [];
 }
 
+export function watchExcludedExtensionIds(onChange) {
+  function handleChange(changes, areaName) {
+    const change = changes[EXCLUDED_EXTENSIONS_KEY];
+    if (areaName === "sync" && change) onChange(change.newValue ?? []);
+  }
+
+  chrome.storage.onChanged.addListener(handleChange);
+  return () => chrome.storage.onChanged.removeListener(handleChange);
+}
+
 export function switchExtension(extension) {
   return callChrome((callback) =>
     chrome.management.setEnabled(extension.id, !extension.enabled, callback)
   );
 }
 
-export async function switchExcludedStatus(id, excludedIds) {
-  const nextExcludedIds = excludedIds.includes(id)
-    ? excludedIds.filter((excludedId) => excludedId !== id)
-    : [...excludedIds, id];
+export function setExcludedStatus(id, excluded) {
+  // Serialize read-modify-write operations across options tabs in this profile.
+  return navigator.locks.request(EXCLUDED_EXTENSIONS_KEY, async () => {
+    const excludedIds = await getExcludedExtensionIds();
+    if (excludedIds.includes(id) === excluded) return;
 
-  await callChrome((callback) =>
-    chrome.storage.sync.set({ [EXCLUDED_EXTENSIONS_KEY]: nextExcludedIds }, callback)
-  );
+    const nextExcludedIds = excluded
+      ? [...excludedIds, id]
+      : excludedIds.filter((excludedId) => excludedId !== id);
 
-  return nextExcludedIds;
+    await callChrome((callback) =>
+      chrome.storage.sync.set({ [EXCLUDED_EXTENSIONS_KEY]: nextExcludedIds }, callback)
+    );
+  });
 }
 
 export function getIconUrl(extension) {

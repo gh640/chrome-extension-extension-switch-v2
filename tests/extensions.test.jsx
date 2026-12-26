@@ -1,17 +1,18 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import Options from "../options/App.jsx";
 import Popup from "../popup/App.jsx";
-import { getIconUrl, switchExcludedStatus } from "../utils.js";
+import { getIconUrl, setExcludedStatus } from "../utils.js";
 
 let apps;
 let storedIds;
 let runtime;
 let management;
 let storage;
+let storageListeners;
 
 beforeEach(() => {
   apps = [
@@ -21,6 +22,7 @@ beforeEach(() => {
     { id: "theme", name: "Theme", type: "theme", enabled: true },
   ];
   storedIds = [];
+  storageListeners = new Set();
   runtime = { id: "self" };
   management = {
     getAll: vi.fn((callback) => callback(apps.map((app) => ({ ...app })))),
@@ -32,17 +34,46 @@ beforeEach(() => {
   storage = {
     get: vi.fn((_key, callback) => callback({ extensionsExcluded: [...storedIds] })),
     set: vi.fn((settings, callback) => {
-      storedIds = [...settings.extensionsExcluded];
+      updateStoredIds(settings.extensionsExcluded);
       callback();
     }),
   };
-  vi.stubGlobal("chrome", { runtime, management, storage: { sync: storage } });
+  vi.stubGlobal("chrome", {
+    runtime,
+    management,
+    storage: {
+      sync: storage,
+      onChanged: {
+        addListener: (listener) => storageListeners.add(listener),
+        removeListener: (listener) => storageListeners.delete(listener),
+      },
+    },
+  });
+  const pending = new Map();
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: {
+      request: (name, task) => {
+        const operation = (pending.get(name) ?? Promise.resolve()).then(task);
+        pending.set(name, operation.catch(() => {}));
+        return operation;
+      },
+    },
+  });
 });
 
 afterEach(() => {
   cleanup();
+  delete navigator.locks;
   vi.unstubAllGlobals();
 });
+
+function updateStoredIds(ids) {
+  storedIds = [...ids];
+  for (const listener of storageListeners) {
+    listener({ extensionsExcluded: { newValue: [...storedIds] } }, "sync");
+  }
+}
 
 function fail(callback) {
   runtime.lastError = { message: "Chrome API rejected the operation" };
@@ -171,7 +202,7 @@ test("options retains saved preferences, blocks concurrent saves, and commits on
   expect(alpha.disabled).toBe(true);
   expect(other.disabled).toBe(true);
   fireEvent.click(alpha);
-  expect(storage.set).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(storage.set).toHaveBeenCalledTimes(1));
 
   await act(async () => completeSave());
   expect(screen.getByRole("alert").textContent).toBe('Could not save the exclusion setting for "Other".');
@@ -193,9 +224,65 @@ test("options retains saved preferences, blocks concurrent saves, and commits on
 test("saving exclusions leaves the input array intact on removal and failed addition", async () => {
   const original = Object.freeze(["alpha"]);
 
-  await expect(switchExcludedStatus("alpha", original)).resolves.toEqual([]);
+  storage.get.mockImplementation((_key, callback) => callback({ extensionsExcluded: original }));
+  await setExcludedStatus("alpha", false);
+  expect(storedIds).toEqual([]);
   storage.set.mockImplementationOnce((_settings, callback) => fail(callback));
-  await expect(switchExcludedStatus("other", original)).rejects.toThrow("Chrome API rejected");
+  await expect(setExcludedStatus("other", true)).rejects.toThrow("Chrome API rejected");
 
   expect(original).toEqual(["alpha"]);
+});
+
+test("overlapping saves from two options pages preserve both changes", async () => {
+  let completeSave;
+  storage.set.mockImplementationOnce((settings, callback) => {
+    completeSave = () => {
+      updateStoredIds(settings.extensionsExcluded);
+      callback();
+    };
+  });
+  const first = within(render(<Options />).container);
+  const second = within(render(<Options />).container);
+  const alpha = await first.findByRole("checkbox", { name: "Alpha" });
+  const other = await second.findByRole("checkbox", { name: "Other" });
+
+  fireEvent.click(alpha);
+  fireEvent.click(other);
+  await waitFor(() => expect(storage.set).toHaveBeenCalledTimes(1));
+  await act(async () => completeSave());
+
+  expect(storedIds).toEqual(["alpha", "other"]);
+  for (const view of [first, second]) {
+    expect(view.getByRole("checkbox", { name: "Alpha" }).checked).toBe(true);
+    expect(view.getByRole("checkbox", { name: "Other" }).checked).toBe(true);
+  }
+});
+
+test("options reflects incoming exclusions and refreshes the extension list after saving", async () => {
+  render(<Options />);
+  const alpha = await screen.findByRole("checkbox", { name: "Alpha" });
+  const other = screen.getByRole("checkbox", { name: "Other" });
+
+  act(() => updateStoredIds(["other"]));
+  expect(other.checked).toBe(true);
+  apps = apps.filter((app) => app.id !== "other");
+  apps.push({ id: "new", name: "New", type: "extension", enabled: true });
+  await act(async () => fireEvent.click(alpha));
+
+  expect(storedIds).toEqual(["other", "alpha"]);
+  expect(screen.queryByRole("checkbox", { name: "Other" })).toBeNull();
+  expect(screen.getByRole("checkbox", { name: "New" }).checked).toBe(false);
+});
+
+test("options keeps a successful exclusion when refreshing the extension list fails", async () => {
+  render(<Options />);
+  const alpha = await screen.findByRole("checkbox", { name: "Alpha" });
+  management.getAll.mockImplementationOnce(fail);
+  fireEvent.click(alpha);
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "The exclusion setting was saved, but the extension list could not be refreshed."
+  );
+  expect(alpha.checked).toBe(true);
+  expect(storedIds).toEqual(["alpha"]);
 });
