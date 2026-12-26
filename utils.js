@@ -1,138 +1,88 @@
-/**
- * Get extentions.
- */
+const EXCLUDED_EXTENSIONS_KEY = "extensionsExcluded";
+
+// Read lastError inside the callback, where Chrome makes it available.
+function callChrome(invoke) {
+  return new Promise((resolve, reject) => {
+    invoke((result) => {
+      const error = chrome.runtime.lastError;
+
+      if (error) {
+        reject(new Error(error.message));
+      } else {
+        resolve(result);
+      }
+    });
+  });
+}
+
 export async function getExtensions() {
-  const excludedIds = await getExcludedExtensionIds();
+  const [extensions, excludedIds] = await Promise.all([
+    getAllExtensions(),
+    getExcludedExtensionIds(),
+  ]);
 
-  return (await getAllExtensions()).filter(isTarget);
-
-  // Check if the app is a target.
-  function isTarget(app) {
-    return !excludedIds.includes(app.id);
-  }
+  return extensions.filter((extension) => !excludedIds.includes(extension.id));
 }
 
-/**
- * Get all extensions.
- */
 export async function getAllExtensions() {
-  const id = chrome.runtime.id;
+  const apps = await callChrome((callback) => chrome.management.getAll(callback));
 
-  return (await getApps()).filter(isTarget).sort(compareName);
-
-  // Check if the app is a target.
-  function isTarget(app) {
-    return app.type === "extension" && app.id !== id;
-  }
-
-  // Comparator which uses `.name` property.
-  function compareName(e1, e2) {
-    if (e1.name < e2.name) {
-      return -1;
-    } else if (e1.name > e2.name) {
-      return 1;
-    }
-
-    return 0;
-  }
+  return apps
+    .filter((app) => app.type === "extension" && app.id !== chrome.runtime.id)
+    .sort(compareName);
 }
 
-/**
- * Get the excluded extension ids.
- */
+function compareName(a, b) {
+  if (a.name < b.name) return -1;
+  if (a.name > b.name) return 1;
+  return 0;
+}
+
 export async function getExcludedExtensionIds() {
-  const KEY = "extensionsExcluded";
-  const result = await getStorage(KEY);
-  return result[KEY] || [];
+  const result = await callChrome((callback) =>
+    chrome.storage.sync.get(EXCLUDED_EXTENSIONS_KEY, callback)
+  );
+  return result[EXCLUDED_EXTENSIONS_KEY] || [];
 }
 
-/**
- * Get the apps using the Chrome API.
- */
-async function getApps() {
-  return new Promise((resolve) => {
-    chrome.management.getAll((apps) => {
-      resolve(apps);
-    });
-  });
-}
-
-/**
- * Get a storage value.
- */
-async function getStorage(key) {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get(key, (result) => {
-      resolve(result);
-    });
-  });
-}
-
-/**
- * Get an extension info.
- */
-async function getExtension(id) {
-  return new Promise((resolve) => {
-    chrome.management.get(id, (app) => {
-      resolve(app);
-    });
-  });
-}
-
-/**
- * Switch the state of an extension.
- */
-export async function switchExtension(app) {
-  return new Promise((resolve) => {
-    chrome.management.setEnabled(app.id, !app.enabled, () => {
-      resolve();
-    });
-  });
-}
-
-/**
- * Switch the excluded setting of an extension.
- */
-export async function switchExcludedStatus(id, excludedIds) {
-  return new Promise((resolve) => {
-    const index = excludedIds.indexOf(id);
-
-    if (index > -1) {
-      excludedIds.splice(index, 1);
-    } else {
-      excludedIds.push(id);
-    }
-
-    const setting = {
-      extensionsExcluded: excludedIds,
-    };
-
-    chrome.storage.sync.set(setting, () => {
-      resolve();
-    });
-  });
-}
-/**
- * Get the extension icon url.
- */
-export function getIconUrl(extension) {
-  const icons = extension.icons;
-
-  // `icons` can be undefined and should be checked.
-  if (Array.isArray(icons)) {
-    if (icons.length > 0) {
-      let [icon] = [...icons].reverse();
-      return icon.url;
-    }
+export function watchExcludedExtensionIds(onChange) {
+  function handleChange(changes, areaName) {
+    const change = changes[EXCLUDED_EXTENSIONS_KEY];
+    if (areaName === "sync" && change) onChange(change.newValue ?? []);
   }
 
-  return null;
+  chrome.storage.onChanged.addListener(handleChange);
+  return () => chrome.storage.onChanged.removeListener(handleChange);
 }
 
-/**
- * Get the extension name for display.
- */
+export function switchExtension(extension) {
+  return callChrome((callback) =>
+    chrome.management.setEnabled(extension.id, !extension.enabled, callback)
+  );
+}
+
+export function setExcludedStatus(id, excluded) {
+  // Serialize read-modify-write operations across options tabs in this profile.
+  return navigator.locks.request(EXCLUDED_EXTENSIONS_KEY, async () => {
+    const excludedIds = await getExcludedExtensionIds();
+    if (excludedIds.includes(id) === excluded) return;
+
+    const nextExcludedIds = excluded
+      ? [...excludedIds, id]
+      : excludedIds.filter((excludedId) => excludedId !== id);
+
+    await callChrome((callback) =>
+      chrome.storage.sync.set({ [EXCLUDED_EXTENSIONS_KEY]: nextExcludedIds }, callback)
+    );
+  });
+}
+
+export function getIconUrl(extension) {
+  const { icons } = extension;
+  return Array.isArray(icons) ? (icons[icons.length - 1]?.url ?? null) : null;
+}
+
 export function getNameDisplay(extension, max) {
-  let name = extension.name;
+  const { name } = extension;
   return name.length > max ? name.slice(0, max) + "..." : name;
 }
